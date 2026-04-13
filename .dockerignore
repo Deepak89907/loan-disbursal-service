@@ -1,0 +1,15 @@
+.git
+.gitignore
+.env
+.env.*
+*.md
+LICENSE
+docker-compose.yaml
+cicd/
+**/*_test.go
+**/testhelper_test.go
+**/mocks_test.go
+.cursor/
+.vscode/
+tmp/
+vendor/
