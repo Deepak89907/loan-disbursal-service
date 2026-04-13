@@ -10,6 +10,9 @@ loan-disbursal-service
 .env
 .env.*
 
+# CI/CD (contains org-specific config)
+cicd/
+
 # IDE
 .cursor/
 .vscode/
