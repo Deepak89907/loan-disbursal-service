@@ -7,6 +7,7 @@ import (
 	"loan-disbursal-service/repository"
 	"loan-disbursal-service/utils"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -73,6 +74,15 @@ func (h *reconTestHarness) cleanup() {
 	h.db.Exec("DELETE FROM account_balances")
 }
 
+func yesterday() time.Time {
+	return time.Now().AddDate(0, 0, -1).Truncate(24 * time.Hour)
+}
+
+func backdateAttempt(h *reconTestHarness, attemptID uint) {
+	h.db.Model(&model.PaymentAttempt{}).Where("id = ?", attemptID).
+		Update("created_at", time.Now().AddDate(0, 0, -2))
+}
+
 func TestReconcile_NoMismatch(t *testing.T) {
 	h := newReconTestHarness()
 	defer h.cleanup()
@@ -83,9 +93,10 @@ func TestReconcile_NoMismatch(t *testing.T) {
 
 	attempt := &model.PaymentAttempt{DisbursementID: disb.ID, Channel: "IMPS", Status: model.AttemptStatusSuccess, AttemptNumber: 1, ExternalReferenceID: "EXT-001"}
 	h.db.Create(attempt)
+	backdateAttempt(h, attempt.ID)
 
 	records := []model.ReconcileRecord{{ExternalReferenceID: "EXT-001", BankStatus: "success"}}
-	results, err := h.reconSvc.Reconcile(ctx, records)
+	results, err := h.reconSvc.Reconcile(ctx, yesterday(), records)
 
 	require.NoError(t, err)
 	require.Len(t, results, 1)
@@ -104,9 +115,10 @@ func TestReconcile_BankSuccessSystemFailed_AutoFix(t *testing.T) {
 
 	attempt := &model.PaymentAttempt{DisbursementID: disb.ID, Channel: "IMPS", Status: model.AttemptStatusUnknown, AttemptNumber: 1, ExternalReferenceID: "EXT-002"}
 	h.db.Create(attempt)
+	backdateAttempt(h, attempt.ID)
 
 	records := []model.ReconcileRecord{{ExternalReferenceID: "EXT-002", BankStatus: "success"}}
-	results, err := h.reconSvc.Reconcile(ctx, records)
+	results, err := h.reconSvc.Reconcile(ctx, yesterday(), records)
 
 	require.NoError(t, err)
 	require.Len(t, results, 1)
@@ -133,9 +145,10 @@ func TestReconcile_BankFailedSystemSuccess_AutoFix(t *testing.T) {
 
 	attempt := &model.PaymentAttempt{DisbursementID: disb.ID, Channel: "NEFT", Status: model.AttemptStatusSuccess, AttemptNumber: 1, ExternalReferenceID: "EXT-003"}
 	h.db.Create(attempt)
+	backdateAttempt(h, attempt.ID)
 
 	records := []model.ReconcileRecord{{ExternalReferenceID: "EXT-003", BankStatus: "failed"}}
-	results, err := h.reconSvc.Reconcile(ctx, records)
+	results, err := h.reconSvc.Reconcile(ctx, yesterday(), records)
 
 	require.NoError(t, err)
 	require.Len(t, results, 1)
@@ -156,7 +169,7 @@ func TestReconcile_UnknownExternalRef_Skipped(t *testing.T) {
 	ctx := reconCtx()
 
 	records := []model.ReconcileRecord{{ExternalReferenceID: "NONEXISTENT", BankStatus: "success"}}
-	results, err := h.reconSvc.Reconcile(ctx, records)
+	results, err := h.reconSvc.Reconcile(ctx, yesterday(), records)
 
 	require.NoError(t, err)
 	assert.Empty(t, results)
@@ -171,11 +184,15 @@ func TestReconcile_MultipleRecords_MixedResults(t *testing.T) {
 
 	disb1 := &model.Disbursement{LoanID: "L10", CustomerID: "C1", Amount: 1000, AccountNumber: "123", IFSCCode: "HDFC0001234", CustomerName: "Test", Status: model.StatusSuccess}
 	h.db.Create(disb1)
-	h.db.Create(&model.PaymentAttempt{DisbursementID: disb1.ID, Channel: "IMPS", Status: model.AttemptStatusSuccess, AttemptNumber: 1, ExternalReferenceID: "MULTI-001"})
+	att1 := &model.PaymentAttempt{DisbursementID: disb1.ID, Channel: "IMPS", Status: model.AttemptStatusSuccess, AttemptNumber: 1, ExternalReferenceID: "MULTI-001"}
+	h.db.Create(att1)
+	backdateAttempt(h, att1.ID)
 
 	disb2 := &model.Disbursement{LoanID: "L11", CustomerID: "C1", Amount: 2000, AccountNumber: "123", IFSCCode: "HDFC0001234", CustomerName: "Test", Status: model.StatusUnknown}
 	h.db.Create(disb2)
-	h.db.Create(&model.PaymentAttempt{DisbursementID: disb2.ID, Channel: "UPI", Status: model.AttemptStatusUnknown, AttemptNumber: 1, ExternalReferenceID: "MULTI-002"})
+	att2 := &model.PaymentAttempt{DisbursementID: disb2.ID, Channel: "UPI", Status: model.AttemptStatusUnknown, AttemptNumber: 1, ExternalReferenceID: "MULTI-002"}
+	h.db.Create(att2)
+	backdateAttempt(h, att2.ID)
 
 	records := []model.ReconcileRecord{
 		{ExternalReferenceID: "MULTI-001", BankStatus: "success"},
@@ -183,7 +200,7 @@ func TestReconcile_MultipleRecords_MixedResults(t *testing.T) {
 		{ExternalReferenceID: "MULTI-MISSING", BankStatus: "failed"},
 	}
 
-	results, err := h.reconSvc.Reconcile(ctx, records)
+	results, err := h.reconSvc.Reconcile(ctx, yesterday(), records)
 	require.NoError(t, err)
 	assert.Len(t, results, 2)
 
@@ -198,6 +215,26 @@ func TestReconcile_MultipleRecords_MixedResults(t *testing.T) {
 	}
 	assert.Equal(t, 1, matchCount)
 	assert.Equal(t, 1, mismatchCount)
+}
+
+func TestReconcile_T1_SkipsFutureAttempts(t *testing.T) {
+	h := newReconTestHarness()
+	defer h.cleanup()
+	ctx := reconCtx()
+
+	disb := &model.Disbursement{LoanID: "L-T1", CustomerID: "C1", Amount: 1000, AccountNumber: "123", IFSCCode: "HDFC0001234", CustomerName: "Test", Status: model.StatusSuccess}
+	h.db.Create(disb)
+
+	attempt := &model.PaymentAttempt{DisbursementID: disb.ID, Channel: "IMPS", Status: model.AttemptStatusSuccess, AttemptNumber: 1, ExternalReferenceID: "EXT-T1"}
+	h.db.Create(attempt)
+
+	twoDaysAgo := time.Now().AddDate(0, 0, -2).Truncate(24 * time.Hour)
+	records := []model.ReconcileRecord{{ExternalReferenceID: "EXT-T1", BankStatus: "success"}}
+	results, err := h.reconSvc.Reconcile(ctx, twoDaysAgo, records)
+
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Contains(t, results[0].SystemStatus, "skipped")
 }
 
 func TestGetMismatches(t *testing.T) {

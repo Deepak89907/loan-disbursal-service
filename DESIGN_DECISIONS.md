@@ -97,6 +97,16 @@ The reconciliation endpoint accepts a JSON bank statement and compares each reco
 
 This handles the most dangerous scenario: a payment that succeeded at the bank but was recorded as failed in the system (potential duplicate disbursement on retry).
 
+### T+1 Settlement Policy
+
+Bank reconciliation files arrive on a T+1 basis (next business day). The API enforces this:
+
+1. **`settlement_date` is required** — The reconciliation request must include a `settlement_date` in `YYYY-MM-DD` format, representing the day the transactions were settled.
+2. **Must be before today** — The controller rejects requests where `settlement_date >= today`, enforcing the T+1 window.
+3. **Attempt date filtering** — Payment attempts created after the settlement date's end-of-day are skipped, preventing reconciliation of transactions that weren't part of that settlement batch.
+
+This ensures the system only reconciles transactions that the bank has actually had time to process and report on.
+
 ## Observability
 
 ### Prometheus Metrics
@@ -112,6 +122,17 @@ The service exposes a `/metrics` endpoint with:
 - **`reconciliation_records_total`** — Reconciliation records by mismatch status
 - **`worker_poll_cycles_total`** / **`worker_disbursements_picked_up_total`** — Worker health
 
+### Grafana Dashboard
+
+A pre-built Grafana dashboard JSON (`grafana/dashboard.json`) is included and can be imported directly into any Grafana instance connected to Prometheus. It provides:
+
+- **Disbursement overview** — Total created, processed counts, active disbursements by status
+- **Channel performance** — Payment attempts by channel/outcome, success rate per channel
+- **Latency monitoring** — Gateway call latency (P50/P95/P99), HTTP request latency (P95)
+- **Worker health** — Poll cycle count, disbursements picked up
+- **HTTP traffic** — Request rate by path and status code
+- **Reconciliation** — Records processed, mismatch rate
+
 ### Structured Logging
 
 Every request gets a `PrefixedLogger` with `request_id`, `customer_id`, and `route_name`. All service-layer operations log with `disbursement_id` for traceability. Critical failures (balance hold/commit errors) are logged at ERROR level for alerting.
@@ -120,7 +141,7 @@ Every request gets a `PrefixedLogger` with `request_id`, `customer_id`, and `rou
 
 1. **Distributed locking with Redis** — Replace the in-memory `DisbursementLockManager` with Redis-based locks (e.g., Redlock) for safe multi-instance deployment.
 2. **Kafka event sourcing** — Publish disbursement state changes to Kafka for downstream consumers (notifications, audit trail, analytics).
-3. **Grafana dashboard** — Pre-built dashboard JSON importing the Prometheus metrics, with panels for disbursement throughput, channel success rates, P99 latency, and reconciliation mismatch alerts.
+3. **Grafana alerting** — Add alert rules to the dashboard for critical scenarios (high mismatch rate, channel failure spike, worker stalls).
 4. **Circuit breaker per channel** — If a channel's failure rate exceeds a threshold, temporarily disable it without manual intervention.
 5. **CSV reconciliation support** — Currently JSON only; production would need CSV parsing for bank statement uploads.
 6. **DECIMAL precision** — The current `float64` / `DOUBLE` types for money fields risk rounding errors; production should use `DECIMAL(15,2)`.

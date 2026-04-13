@@ -4,6 +4,7 @@ import (
 	"context"
 	"loan-disbursal-service/config"
 	"loan-disbursal-service/constants"
+	"loan-disbursal-service/metrics"
 	"loan-disbursal-service/model"
 	"loan-disbursal-service/repository"
 	"loan-disbursal-service/utils"
@@ -63,6 +64,7 @@ func (w *PaymentWorker) run() {
 
 func (w *PaymentWorker) processBatch() {
 	ctx := context.Background()
+	metrics.WorkerPollCycles.Inc()
 
 	statuses := []model.DisbursementStatus{
 		model.StatusCreated,
@@ -78,6 +80,8 @@ func (w *PaymentWorker) processBatch() {
 	if len(disbursements) == 0 {
 		return
 	}
+
+	metrics.WorkerDisbursementsPickedUp.Add(float64(len(disbursements)))
 
 	for _, d := range disbursements {
 		select {

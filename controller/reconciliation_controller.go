@@ -4,6 +4,7 @@ import (
 	"loan-disbursal-service/model"
 	"loan-disbursal-service/service"
 	"loan-disbursal-service/utils"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -26,7 +27,20 @@ func (ctrl *ReconciliationController) Reconcile(c *gin.Context) {
 		return
 	}
 
-	results, err := ctrl.reconSvc.Reconcile(c.Request.Context(), req.Records)
+	settlementDate, err := time.Parse("2006-01-02", req.SettlementDate)
+	if err != nil {
+		logger.Error("invalid settlement_date format", "error", err)
+		utils.BadRequest(c, "settlement_date must be in YYYY-MM-DD format")
+		return
+	}
+
+	today := time.Now().Truncate(24 * time.Hour)
+	if !settlementDate.Before(today) {
+		utils.BadRequest(c, "settlement_date must be before today (T+1 policy: bank statements settle next day)")
+		return
+	}
+
+	results, err := ctrl.reconSvc.Reconcile(c.Request.Context(), settlementDate, req.Records)
 	if err != nil {
 		logger.Error("reconciliation failed", "error", err)
 		utils.InternalError(c, "reconciliation failed")

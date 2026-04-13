@@ -108,6 +108,7 @@ func (s *disbursementService) CreateDisbursement(ctx context.Context, req model.
 	}
 
 	metrics.DisbursementsCreated.Inc()
+	metrics.ActiveDisbursements.WithLabelValues(string(model.StatusCreated)).Inc()
 
 	logger.Info("disbursement created",
 		"disbursement_id", disbursement.ID,
@@ -228,6 +229,8 @@ func (s *disbursementService) ProcessDisbursement(ctx context.Context, id uint) 
 		}
 
 		d.Status = model.StatusProcessing
+		metrics.ActiveDisbursements.WithLabelValues(string(model.StatusCreated)).Dec()
+		metrics.ActiveDisbursements.WithLabelValues(string(model.StatusProcessing)).Inc()
 		return tx.Model(d).Update("status", model.StatusProcessing).Error
 	})
 
@@ -293,6 +296,8 @@ func (s *disbursementService) ProcessDisbursement(ctx context.Context, id uint) 
 	if resp.Success {
 		metrics.PaymentAttempts.WithLabelValues(channel.Name, "success").Inc()
 		metrics.DisbursementsProcessed.WithLabelValues("success", channel.Name).Inc()
+		metrics.ActiveDisbursements.WithLabelValues(string(model.StatusProcessing)).Dec()
+		metrics.ActiveDisbursements.WithLabelValues(string(model.StatusSuccess)).Inc()
 		s.commitBalanceHold(ctx, d)
 		_ = s.attemptRepo.UpdateStatus(ctx, attempt.ID, model.AttemptStatusSuccess, "")
 		_ = s.disbursementRepo.UpdateStatus(ctx, id, model.StatusSuccess, channel.Name)
@@ -309,6 +314,8 @@ func (s *disbursementService) ProcessDisbursement(ctx context.Context, id uint) 
 
 	if resp.IsPermanentFailure {
 		metrics.DisbursementsProcessed.WithLabelValues("failed_permanent", channel.Name).Inc()
+		metrics.ActiveDisbursements.WithLabelValues(string(model.StatusProcessing)).Dec()
+		metrics.ActiveDisbursements.WithLabelValues(string(model.StatusFailed)).Inc()
 		s.rollbackBalanceHold(ctx, d)
 		_ = s.disbursementRepo.UpdateStatus(ctx, id, model.StatusFailed, channel.Name)
 		logger.Error("permanent payment failure",
@@ -319,6 +326,8 @@ func (s *disbursementService) ProcessDisbursement(ctx context.Context, id uint) 
 	}
 
 	s.rollbackBalanceHold(ctx, d)
+	metrics.ActiveDisbursements.WithLabelValues(string(model.StatusProcessing)).Dec()
+	metrics.ActiveDisbursements.WithLabelValues(string(model.StatusRetrying)).Inc()
 	_ = s.disbursementRepo.UpdateStatus(ctx, id, model.StatusRetrying, channel.Name)
 	logger.Warn("temporary payment failure, will retry",
 		"disbursement_id", id,

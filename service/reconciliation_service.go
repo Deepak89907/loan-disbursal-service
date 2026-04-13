@@ -3,16 +3,18 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"loan-disbursal-service/metrics"
 	"loan-disbursal-service/model"
 	"loan-disbursal-service/repository"
 	"loan-disbursal-service/utils"
+	"time"
 
 	"gorm.io/gorm"
 )
 
 type ReconciliationService interface {
-	Reconcile(ctx context.Context, records []model.ReconcileRecord) ([]model.Reconciliation, error)
+	Reconcile(ctx context.Context, settlementDate time.Time, records []model.ReconcileRecord) ([]model.Reconciliation, error)
 	GetMismatches(ctx context.Context) ([]model.Reconciliation, error)
 }
 
@@ -40,9 +42,11 @@ func NewReconciliationService(
 	}
 }
 
-func (s *reconciliationService) Reconcile(ctx context.Context, records []model.ReconcileRecord) ([]model.Reconciliation, error) {
+func (s *reconciliationService) Reconcile(ctx context.Context, settlementDate time.Time, records []model.ReconcileRecord) ([]model.Reconciliation, error) {
 	logger := utils.GetLoggerFromContext(ctx)
 	var results []model.Reconciliation
+
+	settlementEnd := settlementDate.Add(24 * time.Hour)
 
 	for _, record := range records {
 		attempt, err := s.attemptRepo.FindByExternalReferenceID(ctx, record.ExternalReferenceID)
@@ -54,6 +58,21 @@ func (s *reconciliationService) Reconcile(ctx context.Context, records []model.R
 				continue
 			}
 			logger.Error("failed to find attempt by external ref", "error", err)
+			continue
+		}
+
+		if attempt.CreatedAt.After(settlementEnd) {
+			logger.Warn("skipping: attempt is newer than settlement date (T+1 policy)",
+				"external_ref", record.ExternalReferenceID,
+				"attempt_date", attempt.CreatedAt.Format("2006-01-02"),
+				"settlement_date", settlementDate.Format("2006-01-02"),
+			)
+			results = append(results, model.Reconciliation{
+				ExternalReferenceID: record.ExternalReferenceID,
+				BankStatus:          record.BankStatus,
+				SystemStatus:        fmt.Sprintf("skipped: attempt created after settlement date %s", settlementDate.Format("2006-01-02")),
+				MismatchFlag:        false,
+			})
 			continue
 		}
 

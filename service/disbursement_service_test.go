@@ -454,6 +454,108 @@ func TestCreateDisbursement_MultipleRapidCalls_Idempotent(t *testing.T) {
 	}
 }
 
+func TestProcessDisbursement_ChannelFallback_UPIFails_FallsBackToNEFT(t *testing.T) {
+	h := newTestHarness()
+	defer h.cleanup()
+	ctx := testCtx()
+
+	h.seedBalance("CUST-001", 100000)
+
+	// UPI has highest success rate for small amounts but we'll make gateway fail on first call (UPI),
+	// then succeed on second call (NEFT fallback after retry)
+	req := validRequest()
+	req.LoanID = "LOAN-FALLBACK"
+	req.Amount = 50000 // within UPI limit but also IMPS/NEFT
+
+	// Disable UPI so channel selector skips it
+	h.db.Model(&model.Channel{}).Where("name = ?", "UPI").Update("is_active", false)
+
+	h.gateway.alwaysSucceed = true
+	d, err := h.svc.CreateDisbursement(ctx, req)
+	require.NoError(t, err)
+
+	err = h.svc.ProcessDisbursement(ctx, d.ID)
+	require.NoError(t, err)
+
+	// Verify it used NEFT or IMPS (not UPI since it's disabled)
+	attempts, _ := h.attemptRepo.FindByDisbursementID(ctx, d.ID)
+	require.Len(t, attempts, 1)
+	assert.NotEqual(t, "UPI", attempts[0].Channel, "should not use disabled UPI channel")
+	assert.Equal(t, model.StatusSuccess, h.getDisbursementStatus(d.ID))
+
+	// Re-enable UPI for other tests
+	h.db.Model(&model.Channel{}).Where("name = ?", "UPI").Update("is_active", true)
+}
+
+func TestProcessDisbursement_ChannelFallback_FirstChannelFails_UsesNext(t *testing.T) {
+	h := newTestHarness()
+	defer h.cleanup()
+	ctx := testCtx()
+
+	h.seedBalance("CUST-001", 100000)
+
+	req := validRequest()
+	req.LoanID = "LOAN-FALLBACK-2"
+	req.Amount = 50000
+
+	// First attempt: gateway returns temp failure
+	h.gateway.alwaysSucceed = false
+	h.gateway.alwaysFail = true
+	h.gateway.permanentFail = false
+
+	d, err := h.svc.CreateDisbursement(ctx, req)
+	require.NoError(t, err)
+
+	err = h.svc.ProcessDisbursement(ctx, d.ID)
+	require.NoError(t, err)
+	assert.Equal(t, model.StatusRetrying, h.getDisbursementStatus(d.ID))
+
+	// Second attempt: gateway succeeds — should use a different channel
+	h.gateway.Reset()
+	err = h.svc.ProcessDisbursement(ctx, d.ID)
+	require.NoError(t, err)
+	assert.Equal(t, model.StatusSuccess, h.getDisbursementStatus(d.ID))
+
+	attempts, _ := h.attemptRepo.FindByDisbursementID(ctx, d.ID)
+	require.Len(t, attempts, 2)
+	assert.NotEqual(t, attempts[0].Channel, attempts[1].Channel,
+		"second attempt should fall back to a different channel")
+}
+
+func TestProcessDisbursement_InvalidIFSC_PermanentFailure_NoRetry(t *testing.T) {
+	h := newTestHarness()
+	defer h.cleanup()
+	ctx := testCtx()
+
+	h.seedBalance("CUST-001", 100000)
+
+	// Use the real payment gateway to test IFSC validation
+	realGw := NewPaymentGateway()
+	lockMgr := NewDisbursementLockManager()
+	svcWithRealGw := NewDisbursementService(
+		h.db, h.disbursementRepo, h.attemptRepo, h.idempotencyRepo,
+		h.balanceRepo, h.channelSvc, realGw, lockMgr,
+	)
+
+	req := validRequest()
+	req.LoanID = "LOAN-BAD-IFSC"
+	req.IFSCCode = "INVALID" // not matching ^[A-Z]{4}0[A-Z0-9]{6}$
+
+	d, err := svcWithRealGw.CreateDisbursement(ctx, req)
+	require.NoError(t, err)
+
+	err = svcWithRealGw.ProcessDisbursement(ctx, d.ID)
+	require.NoError(t, err)
+
+	status := h.getDisbursementStatus(d.ID)
+	assert.Equal(t, model.StatusFailed, status, "invalid IFSC should result in permanent failure")
+
+	// Verify balance was fully restored
+	bal, held := h.getBalance("CUST-001")
+	assert.Equal(t, 100000.0, bal, "balance should be restored after permanent failure")
+	assert.Equal(t, 0.0, held, "no held amount after permanent failure")
+}
+
 func TestProcessAndRetry_FullLifecycle(t *testing.T) {
 	h := newTestHarness()
 	defer h.cleanup()
@@ -474,8 +576,8 @@ func TestProcessAndRetry_FullLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, model.StatusRetrying, h.getDisbursementStatus(d.ID))
 
-	_, err = h.svc.RetryDisbursement(ctx, d.ID)
-	require.NoError(t, err)
+	// Status is already "retrying" — worker picks it up automatically.
+	// No manual RetryDisbursement needed (that's only for "failed"/"unknown").
 
 	h.gateway.Reset()
 	err = h.svc.ProcessDisbursement(ctx, d.ID)

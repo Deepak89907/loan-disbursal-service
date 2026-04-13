@@ -10,7 +10,8 @@ type CreateDisbursementRequest struct {
 }
 
 type ReconcileRequest struct {
-	Records []ReconcileRecord `json:"records" binding:"required,dive"`
+	SettlementDate string            `json:"settlement_date" binding:"required"`
+	Records        []ReconcileRecord `json:"records" binding:"required,dive"`
 }
 
 type ReconcileRecord struct {
